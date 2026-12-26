@@ -1,5 +1,6 @@
 import itertools
 import logging
+import os
 from functools import partial
 from typing import Any, Optional
 
@@ -2482,9 +2483,15 @@ class Glm5NextMoE(nn.Module):
         # Separate gate/up projections, or one fused [gate; up] gate_up_proj
         # (MoE gate/up fusion); the kernels read either layout in place.
         routed_gate, routed_up, x_rot = _routed_projections(sw, x2)
+        num_experts = int(routed_gate.weight.shape[0]) if hasattr(routed_gate, "weight") else 0
+        force_grouped = os.environ.get("OMLX_GLM5_GROUPED_MOE", "0") == "1"
         grouped = (
             dk.group_expert_routes(routes)
-            if (2 <= T <= 8 and routes.size <= 256)
+            if (
+                2 <= T <= 8
+                and routes.size <= 256
+                and (force_grouped or (num_experts > 0 and routes.size >= num_experts))
+            )
             else None
         )
         if shared is not None and (T == 1 or _row_exact_armed()):

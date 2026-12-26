@@ -356,6 +356,11 @@ inline void glm_qmv_rows_multi(
   constexpr int in_vec_size_w = K * bytes_per_pack / pack_factor;
   constexpr int in_vec_size_g = K / group_size;
 
+  if (tc == 1) {
+    glm_qmv_rows<T, K, group_size, bits, RPS>(
+        ws, scales, biases, x_base + x_offs[0], simd_lid, result[0]);
+    return;
+  }
   thread float x_thread[values_per_thread];
   ws += simd_lid * bytes_per_thread;
   scales += simd_lid / scale_step_per_thread;
@@ -406,6 +411,10 @@ inline void glm_oqh_rows_multi(
   constexpr int in_vec_size_w = K * bytes_per_pack / pack_factor;
   constexpr float center = float((1 << bits) - 1) / 2.0f;
 
+  if (tc == 1) {
+    glm_oqh_rows<T, K, bits, RPS>(ws, x_base + x_offs[0], simd_lid, result[0]);
+    return;
+  }
   thread float x_thread[values_per_thread];
   ws += simd_lid * bytes_per_thread;
   const size_t x_lane = size_t(simd_lid) * values_per_thread;
@@ -2528,11 +2537,16 @@ _KDA_SOURCE = r"""
       win[CK - 1 + t] = proj[t * PROJ_W + gc];
     }
     const device T* w = conv_w + gc * CK;
+    const T w0 = w[0];
+    const T w1 = w[1];
+    const T w2 = w[2];
+    const T w3 = w[3];
     for (int t = 0; t < TOK; t++) {
       float acc = 0.0;
-      for (int j = 0; j < CK; ++j) {
-        acc += static_cast<float>(win[t + j]) * w[j];
-      }
+      acc += static_cast<float>(win[t + 0]) * w0;
+      acc += static_cast<float>(win[t + 1]) * w1;
+      acc += static_cast<float>(win[t + 2]) * w2;
+      acc += static_cast<float>(win[t + 3]) * w3;
       T co = static_cast<T>(acc);
       T sgm = glm_sigmoid<T>(co);
       T sv = co * sgm;
@@ -2549,7 +2563,7 @@ _KDA_SOURCE = r"""
     }
   }
 
-  // ---- 3a. low-rank gate projections (qmv_quad rows of this head) ----------
+  // ---- 3a. low-rank gate projections (qmv_quad / q5 rows of this head) -----
 #if PRE_AG
   for (int e = int(tid); e < TOK * DK; e += NT) {
     const int t = e / DK;
@@ -2558,38 +2572,40 @@ _KDA_SOURCE = r"""
     gates[t][i] = gate_pre[t * QKV + h * DK + i];
   }
 #elif GATE5
-  // 5-bit K = 128 rows: MLX's one-row qmv (qmv_impl): lanes 0..15 load
-  // 8 values each (load_vector_safe / qdot_safe with N = 8, i.e. load_vector
-  // / qdot), lanes 16..31 add nothing, one simd_sum per row.
+  // 5-bit K = 128 rows: MLX's one-row qmv (qmv_impl) uses 16 active lanes
+  // (8 values/lane). Pack fb on lanes 0..15 and gb on lanes 16..31 so both
+  // halves of every simdgroup stay active, and hoist the 5-byte weight slice
+  // into registers across all TOK tokens (0.0-ULP identical).
   {
     static_assert(DK == 128, "5-bit gate rows: DK == 128");
     constexpr int WBYTES = 128 * 5 / 8;           // 80 bytes per weight row
     constexpr int G = 128 / GS;                   // groups per row
-    for (int q = int(sg); q < 2 * DK; q += NSG) {
-      const int which = q / DK;
-      const int i = q % DK;
+    const int which = int(lane >> 4);
+    const int hl = int(lane & 15u);
+    for (int i = int(sg); i < DK; i += NSG) {
       const int row = h * DK + i;
-      const device uint8_t* wl = nullptr;
-      float s = 0.0f;
-      float b = 0.0f;
-      if (lane < 16u) {
-        wl = (const device uint8_t*)(which == 0 ? fb_w : gb_w)
-            + size_t(row) * WBYTES + int(lane) * 5;
-        const device T* sl = (which == 0 ? fb_s : gb_s) + row * G + int(lane) / (GS / 8);
-        const device T* bl = (which == 0 ? fb_b : gb_b) + row * G + int(lane) / (GS / 8);
-        s = sl[0];
-        b = bl[0];
-      }
+      const device uint8_t* wl = (const device uint8_t*)(which == 0 ? fb_w : gb_w)
+          + size_t(row) * WBYTES + hl * 5;
+      uint8_t wreg[5];
+      wreg[0] = wl[0];
+      wreg[1] = wl[1];
+      wreg[2] = wl[2];
+      wreg[3] = wl[3];
+      wreg[4] = wl[4];
+      const device T* sl = (which == 0 ? fb_s : gb_s) + row * G + hl / (GS / 8);
+      const device T* bl = (which == 0 ? fb_b : gb_b) + row * G + hl / (GS / 8);
+      const float s = sl[0];
+      const float b = bl[0];
       for (int t = 0; t < TOK; t++) {
-        float result = 0;
-        if (lane < 16u) {
-          const device T* xin = proj + t * PROJ_W + (which == 0 ? OFF_FA : OFF_GA) + int(lane) * 8;
-          float x_thread[8];
-          float sum = glm_load_vector<T, 8, 5>(xin, x_thread);
-          result += glm_qdot<8, 5>(wl, x_thread, s, b, sum);
-        }
-        result = simd_sum(result);
-        if (lane == 0) {
+        const device T* xin = proj + t * PROJ_W + (which == 0 ? OFF_FA : OFF_GA) + hl * 8;
+        float x_thread[8];
+        float sum = glm_load_vector<T, 8, 5>(xin, x_thread);
+        float result = glm_qdot_thread<8, 5>(wreg, x_thread, s, b, sum);
+        result += simd_shuffle_down(result, 8);
+        result += simd_shuffle_down(result, 4);
+        result += simd_shuffle_down(result, 2);
+        result += simd_shuffle_down(result, 1);
+        if (hl == 0) {
           if (which == 0) {
             as_[t][i] = static_cast<T>(result);
           } else {
@@ -2603,6 +2619,7 @@ _KDA_SOURCE = r"""
   {
     constexpr int VPT = 32;                       // values per thread (K = 128)
     constexpr int WBYTES = 128 * BITS / 8;        // bytes per weight row
+    constexpr int LBYTES = VPT * BITS / 8;        // bytes per lane
     constexpr int G = 128 / GS;                   // groups per row
     constexpr int NQUADS = NT / 4;
     const int ql = int(tid) % 4;
@@ -2611,7 +2628,11 @@ _KDA_SOURCE = r"""
       const int i = quad % DK;
       const int row = h * DK + i;
       const device uint8_t* wl = (const device uint8_t*)(which == 0 ? fb_w : gb_w)
-          + size_t(row) * WBYTES + ql * (VPT * BITS / 8);
+          + size_t(row) * WBYTES + ql * LBYTES;
+      uint8_t wreg[LBYTES];
+      for (int b_i = 0; b_i < LBYTES; ++b_i) {
+        wreg[b_i] = wl[b_i];
+      }
       const device T* sl = (which == 0 ? fb_s : gb_s) + row * G + ql / (GS / VPT);
       const device T* bl = (which == 0 ? fb_b : gb_b) + row * G + ql / (GS / VPT);
       const float s = sl[0];
@@ -2620,8 +2641,7 @@ _KDA_SOURCE = r"""
         const device T* xin = proj + t * PROJ_W + (which == 0 ? OFF_FA : OFF_GA) + ql * VPT;
         float x_thread[VPT];
         float sum = glm_load_vector<T, VPT, BITS>(xin, x_thread);
-        float result = 0;
-        result += glm_qdot<VPT, BITS>(wl, x_thread, s, b, sum);
+        float result = glm_qdot_thread<VPT, BITS>(wreg, x_thread, s, b, sum);
         result = quad_sum(result);
         if (ql == 0) {
           if (which == 0) {
@@ -2663,10 +2683,10 @@ _KDA_SOURCE = r"""
   }
 
   // ---- 3b. g = exp(lower * sigmoid(exp(A_log) * (a + dt_bias))), beta -------
+  const float ea = metal::precise::exp(a_log[h]);
   for (int e = int(tid); e < TOK * DK; e += NT) {
     const int t = e / DK;
     const int i = e % DK;
-    float ea = metal::precise::exp(a_log[h]);
     float af = static_cast<float>(as_[t][i]);
     float s1 = af + dt_bias[h * DK + i];
     float s2 = ea * s1;
@@ -2679,19 +2699,26 @@ _KDA_SOURCE = r"""
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // ---- 4. vector-gated delta rule --------------------------------------------
+  // ---- 4. vector-gated delta rule (float4 state I/O, exact sequential sum) --
   for (int dv_idx = int(sg); dv_idx < DK; dv_idx += NSG) {
     constexpr int n_per_t = DK / 32;
     const int dk_idx = int(lane);
+    const size_t st_off = (size_t(h) * DK + dv_idx) * (DK / 4) + dk_idx;
     float state[n_per_t];
-    for (int i = 0; i < n_per_t; ++i) {
-      auto s_idx = n_per_t * dk_idx + i;
 #if HAS_STATE
-      state[i] = static_cast<float>(state_in[(size_t(h) * DK + dv_idx) * DK + s_idx]);
-#else
-      state[i] = 0.0f;
-#endif
+    {
+      const float4 s4 = ((const device float4*)state_in)[st_off];
+      state[0] = s4.x;
+      state[1] = s4.y;
+      state[2] = s4.z;
+      state[3] = s4.w;
     }
+#else
+    state[0] = 0.0f;
+    state[1] = 0.0f;
+    state[2] = 0.0f;
+    state[3] = 0.0f;
+#endif
     for (int t = 0; t < TOK; ++t) {
       float kv_mem = 0.0f;
       for (int i = 0; i < n_per_t; ++i) {
@@ -2714,10 +2741,7 @@ _KDA_SOURCE = r"""
         ys[t][dv_idx] = static_cast<T>(out);
       }
     }
-    for (int i = 0; i < n_per_t; ++i) {
-      auto s_idx = n_per_t * dk_idx + i;
-      state_out[(size_t(h) * DK + dv_idx) * DK + s_idx] = static_cast<float>(state[i]);
-    }
+    ((device float4*)state_out)[st_off] = float4(state[0], state[1], state[2], state[3]);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
