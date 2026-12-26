@@ -279,11 +279,11 @@ def _out_nb(att, oq, c, tiles, mma, exact):
     return _trellis_out(att, oq, c, tiles, exact)
 
 
-def _ffn_nb(blk, x, c, tiles):
+def _ffn_nb(blk, x, c, tiles, xq=None):
     if isinstance(blk.ffn.experts, TrellisExperts):
         idx, w = DM.route(blk.ffn, x, c)
         return blk.ffn.trellis_block()(x, idx, w)
-    return DM.fused_decode_moe_nb(blk.ffn, x, c, mma=tiles)[0]
+    return DM.fused_decode_moe_nb(blk.ffn, x, c, mma=tiles, xq=xq)[0]
 
 
 def hc_post(f, h, post, comb, c):
@@ -1221,9 +1221,9 @@ def decode_block_nb(blk, h, pre, caches, shareds, starts, c, together=True):
                                             caches[r], shareds[r], starts[r], cs[r].reshape(-1), ss[r].reshape(-1), c)[None]
                              for r in range(b_n)])
     a = blk.sum_ranks(_out_nb(att, oq, c, tiles, mx_tiles, exact))
-    coef_f, x2, _, h2 = mix_nb(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
+    coef_f, x2, xq2, h2 = mix_nb(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
     fp, fo, fc = coef_f[:, :hc], coef_f[:, hc:2 * hc], coef_f[:, 2 * hc:]
-    f = blk.sum_ranks(_ffn_nb(blk, x2, c, tiles))
+    f = blk.sum_ranks(_ffn_nb(blk, x2, c, tiles, xq=xq2))
     if shareds[0].get("_defer_post"):
         shareds[0]["_pending_post"] = (f, h2, fo, fc)
         return h2.reshape(b_n, 1, hc, dim), fp.reshape(b_n, 1, hc)
@@ -1449,9 +1449,9 @@ def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, c):
                     for p, sl in zip(prepared, rows)
                 ], 0)
     a = blk.sum_ranks(_out_nb(att, oq, c, tiles, mx_tiles, True))
-    coef_f, x2, _, h2 = mix_nb(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
+    coef_f, x2, xq2, h2 = mix_nb(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
     fp, fo, fc = coef_f[:, :hc], coef_f[:, hc:2 * hc], coef_f[:, 2 * hc:]
-    f = blk.sum_ranks(_ffn_nb(blk, x2, c, tiles))
+    f = blk.sum_ranks(_ffn_nb(blk, x2, c, tiles, xq=xq2))
     if shareds[0].get("_defer_post"):
         shareds[0]["_pending_post"] = (f, h2, fo, fc)
         return h2.reshape(b_n, r_n, hc, dim), fp.reshape(b_n, r_n, hc)
@@ -1741,9 +1741,9 @@ def decode_block_verify_tree(blk, h, pre, cache, shared, start, c, tree):
         att, q, full, parts, memo, cos, sin, c, win_idx=win_idx
     )
     a = blk.sum_ranks(_out_nb(att, oq, c, tiles, False, True))
-    coef_f, x2, _, h2 = mix_nb(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
+    coef_f, x2, xq2, h2 = mix_nb(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
     fp, fo, fc = coef_f[:, :hc], coef_f[:, hc : 2 * hc], coef_f[:, 2 * hc :]
-    f = blk.sum_ranks(_ffn_nb(blk, x2, c, tiles))
+    f = blk.sum_ranks(_ffn_nb(blk, x2, c, tiles, xq=xq2))
     if shared.get("_defer_post"):
         shared["_pending_post"] = (f, h2, fo, fc)
         return h2.reshape(1, r_n, hc, dim), fp.reshape(1, r_n, hc)
@@ -1772,9 +1772,9 @@ def draft_block_nb(blk, h, pre, items, c):
     span = w + r_n
     oq = window_attention_bq(att, q, win, None, {}, cos, sin, c, win_offs=[b * span for b in range(b_n) for _ in range(r_n)], window=span)
     a = gemv_fp8_nb(woa_nb(att, oq, c, mma), att.wo_b, mma=mma)[0]
-    coef_f, x2, _, h2 = mix_nb(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
+    coef_f, x2, xq2, h2 = mix_nb(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
     fp, fo, fc = coef_f[:, :hc], coef_f[:, hc:2 * hc], coef_f[:, 2 * hc:]
-    f = DM.fused_decode_moe_nb(blk.ffn, x2, c, mma=mma)[0]
+    f = DM.fused_decode_moe_nb(blk.ffn, x2, c, mma=mma, xq=xq2)[0]
     h3 = hc_post_nb(f, h2, fo, fc, c)
     return h3.reshape(b_n, r_n, hc, dim), fp.reshape(b_n, r_n, hc)
 
@@ -1822,12 +1822,12 @@ def decode_block(blk, h, pre, cache, shared, start, c):
     ap, ao, ac = coef_a[:hc], coef_a[hc:2 * hc], coef_a[2 * hc:]
     tiles = getattr(blk, "_omlx_verify_exact", False)
     a = blk.sum_ranks(decode_attention(blk.attn, x, xq, cache, shared, start, c, tiles))
-    coef_f, x2, _, h2 = mix(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
+    coef_f, x2, xq2, h2 = mix(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
     fp, fo, fc = coef_f[:hc], coef_f[hc:2 * hc], coef_f[2 * hc:]
     if tiles or isinstance(blk.ffn.experts, TrellisExperts):
-        f = _ffn_nb(blk, x2.reshape(1, -1), c, True).reshape(-1)
+        f = _ffn_nb(blk, x2.reshape(1, -1), c, True, xq=xq2.reshape(1, -1)).reshape(-1)
     else:
-        f = DM.fused_decode_moe(blk.ffn, x2.reshape(1, 1, -1), c)[0].reshape(-1)
+        f = DM.fused_decode_moe(blk.ffn, x2.reshape(1, 1, -1), c, xq=xq2)[0].reshape(-1)
     f = blk.sum_ranks(f)
     if shared.get("_defer_post"):
         shared["_pending_post"] = (f, h2, fo, fc)
